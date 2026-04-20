@@ -140,6 +140,17 @@ def rename_custom_table(
 
     rename_table(cr, table_name, new_table_name, remove_constraints=False)
 
+    # keep m2m fields pointing to the renamed table
+    if column_exists(cr, "ir_model_fields", "relation_table"):
+        cr.execute(
+            """
+            UPDATE ir_model_fields
+               SET relation_table = %s
+             WHERE relation_table = %s
+            """,
+            [new_table_name, table_name],
+        )
+
     module_details = " from module '{}'".format(custom_module) if custom_module else ""
     add_to_migration_reports(
         category="Custom tables/columns",
