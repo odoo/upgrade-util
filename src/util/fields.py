@@ -53,6 +53,7 @@ from .pg import (
     alter_column_type,
     column_exists,
     column_type,
+    create_column,
     create_m2m,
     explode_execute,
     explode_query_range,
@@ -938,16 +939,70 @@ def _convert_field_to_company_dependent(
     else:
         where_condition = cr.mogrify("{0} != %s", [default_value]).decode()
 
-    if company_field:
-        where_condition += format_query(cr, " AND {} IS NOT NULL", company_field)
-        using = format_query(cr, "jsonb_build_object({}, {{0}})", company_field)
-    else:
+    if not company_field:
         using = format_query(
             cr,
             "(SELECT jsonb_object_agg(c.id::text, {}.{{0}}) FROM res_company c)",
             table,
         )
-    alter_column_type(cr, table, field, "jsonb", using=using, where=where_condition)
+        alter_column_type(cr, table, field, "jsonb", using=using, where=where_condition)
+    elif column_exists(cr, table, company_field):
+        where_condition += format_query(cr, " AND {} IS NOT NULL", company_field)
+        using = format_query(cr, "jsonb_build_object({}, {{0}})", company_field)
+        alter_column_type(cr, table, field, "jsonb", using=using, where=where_condition)
+    else:
+        # check if the company_field is a related (with all the chain stored)
+        cr.execute(
+            "SELECT related FROM ir_model_fields WHERE model = %s AND name = %s AND related IS NOT NULL",
+            [model, company_field],
+        )
+        err_msg = "Cannot convert {}.{} to company dependent".format(model, company_field)
+        if not cr.rowcount:
+            raise UpgradeError("{}, the column doesn't exist in {}.".format(err_msg, table))
+        related_path = cr.fetchone()[0].split(".")
+
+        tables = [table]
+        for p in resolve_model_fields_path(cr, model, related_path):
+            if not column_exists(cr, tables[-1], p.field_name):
+                break
+            tables.append(table_of_model(cr, p.relation_model))
+        if len(tables) != len(related_path) + 1 or tables[-1] != "res_company":
+            raise UpgradeError("{}, invalid related path {}".format(err_msg, ".".join(related_path)))
+
+        joins = "\n".join(
+            format_query(cr, "JOIN {t} AS {a} ON {a}.id = {p}.{f}", t=t, a="t{}".format(i), p="t{}".format(i - 1), f=f)
+            for i, (t, f) in enumerate(zip(tables[1:], related_path), 1)
+        )
+
+        # as we need a CTE, we can't use `alter_column_type`. Just do it ourself
+        tmp_column = "_{}_upg".format(field)
+        create_column(cr, table, tmp_column, "jsonb")
+
+        query = format_query(
+            cr,
+            """
+            WITH _r AS (
+                SELECT t0.id, t0.{field} AS value, {tn}.id::text AS company_id
+                  FROM {table} t0
+                  {joins}
+                 WHERE {where}
+                   AND {{parallel_filter}}
+            )
+            UPDATE {table} t
+               SET {tmp_column} = jsonb_build_object(_r.company_id, _r.value)
+              FROM _r
+             WHERE _r.id = t.id
+            """,
+            table=table,
+            field=field,
+            tn="t{}".format(len(related_path)),
+            joins=SQLStr(joins),
+            where=SQLStr(where_condition.format(format_query(cr, "t0.{}", field))),
+            tmp_column=tmp_column,
+        )
+        explode_execute(cr, query, table=table, alias="t0")
+        remove_column(cr, table, field)
+        cr.execute(format_query(cr, "ALTER TABLE {} RENAME COLUMN {} TO {}", table, tmp_column, field))
 
     # delete all old default
     cr.execute("DELETE FROM ir_default WHERE field_id = %s", [field_id])
