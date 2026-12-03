@@ -9,6 +9,7 @@ import uuid
 from ast import literal_eval
 from collections import namedtuple
 from contextlib import contextmanager
+from decimal import Decimal
 
 from lxml import etree
 
@@ -3696,6 +3697,16 @@ class TestJson(UnitTestCase):
             self.assertEqual(util_json.loads(dumped), expected)
             # same result as the stdlib fallback
             self.assertEqual(util_json.loads(dumped), json.loads(json.dumps(value, sort_keys=sort_keys)))
+
+    @parametrize(
+        [
+            (Decimal("1234.56"), 1234.56),
+            ([(1, Decimal("3.50")), (2, None)], [[1, 3.5], [2, None]]),
+            ({"a": Point(Decimal("2.25"), 3)}, {"a": [2.25, 3]}),
+        ]
+    )
+    def test_dumps_decimal(self, value, expected):
+        self.assertEqual(util_json.loads(util_json.dumps(value)), expected)
 
 
 class TestAssertUpdated(UnitTestCase):
