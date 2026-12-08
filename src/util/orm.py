@@ -711,7 +711,10 @@ def custom_module_field_as_manual(env, rollback=True, do_flush=False):
     # 2.3 Temporarily disable rules that come from custom modules
     standard_modules = get_modules()
 
-    access_model = "ir.access" if version_gte("saas~19.4") else "ir.rule"
+    is_ir_access = version_gte("saas~19.4")
+    access_model = "ir.access" if is_ir_access else "ir.rule"
+    extra_filter = SQLStr("AND r.group_id IS NULL" if is_ir_access else "")
+
     query = format_query(
         env.cr,
         """
@@ -723,6 +726,7 @@ def custom_module_field_as_manual(env, rollback=True, do_flush=False):
                    AND d.res_id = r.id
                  WHERE COALESCE(d.module, '') NOT IN %s
                    AND r.active
+                   {1}
                  )
         UPDATE {0} r
            SET active = false
@@ -731,6 +735,7 @@ def custom_module_field_as_manual(env, rollback=True, do_flush=False):
      RETURNING r.id
         """,
         table_of_model(env.cr, access_model),
+        extra_filter,
     )
     env.cr.execute(query, [access_model, tuple(standard_modules)])
     disabled_ir_rule_ids = [r[0] for r in env.cr.fetchall()]
