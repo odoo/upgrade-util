@@ -1816,7 +1816,18 @@ def delete_unused(cr, *xmlids, **kwargs):
         if deactivate:
             deactivate_ids = tuple(set(ids) - set(sub_ids))
             if deactivate_ids:
-                cr.execute(format_query(cr, "UPDATE {} SET active = false WHERE id IN %s", table), [deactivate_ids])
+                if table != "account_return_type":
+                    cr.execute(format_query(cr, "UPDATE {} SET active = false WHERE id IN %s", table), [deactivate_ids])
+                else:
+                    active_column = (
+                        "active_fallback"
+                        if table == "account_return_type" and column_exists(cr, "account_return_type", "active")
+                        else "active"
+                    )
+                    cr.execute(
+                        format_query(cr, "UPDATE {} SET {} = false WHERE id IN %s", table, active_column),
+                        [deactivate_ids],
+                    )
 
     if not keep_xmlids:
         query = """
