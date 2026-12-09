@@ -42,9 +42,9 @@ except ImportError:
 from . import json
 from .const import ENVIRON
 from .domains import _adapt_one_domain, _replace_path, _valid_path_to, adapt_domains
-from .exceptions import SleepyDeveloperError, UpgradeError
+from .exceptions import MigrationError, SleepyDeveloperError, UpgradeError
 from .helpers import _dashboard_actions, _validate_model, model_of_table, resolve_model_fields_path, table_of_model
-from .inherit import for_each_inherit
+from .inherit import direct_inherit_parents, for_each_inherit
 from .misc import AUTO, get_modules, log_progress, safe_eval, version_gte
 from .orm import env, invalidate
 from .pg import (
@@ -939,8 +939,28 @@ def _convert_field_to_company_dependent(
         where_condition = cr.mogrify("{0} != %s", [default_value]).decode()
 
     if company_field:
-        where_condition += format_query(cr, " AND {} IS NOT NULL", company_field)
-        using = format_query(cr, "jsonb_build_object({}, {{0}})", company_field)
+        if column_exists(cr, table, company_field):
+            company_expr = format_query(cr, "{}.{}", table, company_field)
+        else:
+            # not stored on the model: take it from the first `_inherits` parent holding it
+            for parent, inh in direct_inherit_parents(cr, model):
+                parent_table = table_of_model(cr, parent)
+                if inh.via and column_exists(cr, parent_table, company_field):
+                    company_expr = format_query(
+                        cr,
+                        "(SELECT p.{} FROM {} p WHERE p.id = {}.{})",
+                        company_field,
+                        parent_table,
+                        table,
+                        inh.via,
+                    )
+                    break
+            else:
+                raise MigrationError(
+                    "Column {!r} not found on table {!r} nor on its `_inherits` parents".format(company_field, table)
+                )
+        where_condition += format_query(cr, " AND {} IS NOT NULL", company_expr)
+        using = format_query(cr, "jsonb_build_object({}, {{0}})", company_expr)
     else:
         using = format_query(
             cr,

@@ -1880,6 +1880,74 @@ class TestField(UnitTestCase):
         self.assertEqual(test_partners_c2[1].x_test_cd_2, "B")
         self.assertFalse(test_partners_c2[2].x_test_cd_2)
 
+    @unittest.skipIf(not util.version_gte("saas~17.5"), "Company dependent fields are stored as jsonb since saas~17.5")
+    def test_convert_field_to_company_dependent_inherits(self):
+        cr = self.env.cr
+
+        # `res.users` `_inherits` `res.partner` via `partner_id`. `company_id` is stored on both
+        # tables (required on `res.users`), so it always resolves to the model's own column. To
+        # reach the `_inherits` lookup (`company_id` of `product.product` read from
+        # `product.template`), use a company field only stored on the parent.
+        partner_model = self.env["ir.model"].search([("model", "=", "res.partner")])
+        users_model = self.env["ir.model"].search([("model", "=", "res.users")])
+        self.env["ir.model.fields"].create(
+            [
+                {
+                    "name": "x_test_cd_company_id",
+                    "ttype": "many2one",
+                    "relation": "res.company",
+                    "model_id": partner_model.id,
+                },
+                {"name": "x_test_cd_own", "ttype": "char", "model_id": users_model.id},
+                {"name": "x_test_cd_inh", "ttype": "char", "model_id": users_model.id},
+                {"name": "x_test_cd_unknown", "ttype": "char", "model_id": users_model.id},
+            ]
+        )
+        self.assertTrue(util.column_exists(cr, "res_users", "company_id"))
+        self.assertTrue(util.column_exists(cr, "res_partner", "company_id"))
+        self.assertTrue(util.column_exists(cr, "res_partner", "x_test_cd_company_id"))
+        self.assertFalse(util.column_exists(cr, "res_users", "x_test_cd_company_id"))
+
+        c1 = self.env["res.company"].create({"name": "Flancrest"})
+        c2 = self.env["res.company"].create({"name": "Flancrest2"})
+        homer, marge = self.env["res.users"].create(
+            [
+                {"name": "Homer", "login": "homer_cd_inh"},
+                {"name": "Marjorie", "login": "marjorie_cd_inh"},
+            ]
+        )
+        self.env.flush_all()
+        # Homer: own company c1, parent (partner) company c2
+        cr.execute(
+            "UPDATE res_users SET company_id = %s, x_test_cd_own = 'A', x_test_cd_inh = 'A' WHERE id = %s",
+            [c1.id, homer.id],
+        )
+        cr.execute(
+            "UPDATE res_partner SET company_id = %s, x_test_cd_company_id = %s WHERE id = %s",
+            [c2.id, c2.id, homer.partner_id.id],
+        )
+        # Marjorie: no company on the parent
+        cr.execute("UPDATE res_users SET x_test_cd_inh = 'B' WHERE id = %s", [marge.id])
+
+        # `company_id` is stored on `res_users`: the model's own column wins over the parent's one
+        util.make_field_company_dependent(cr, "res.users", "x_test_cd_own", "char")
+        # `x_test_cd_company_id` is only stored on `res_partner`: read through `partner_id`
+        util.make_field_company_dependent(
+            cr, "res.users", "x_test_cd_inh", "char", company_field="x_test_cd_company_id"
+        )
+
+        cr.execute("SELECT id, x_test_cd_own, x_test_cd_inh FROM res_users WHERE id IN %s", [(homer.id, marge.id)])
+        values = {id_: (own, inh) for id_, own, inh in cr.fetchall()}
+        self.assertEqual(values[homer.id], ({str(c1.id): "A"}, {str(c2.id): "A"}))
+        # no company on the parent: value is dropped, same as for a company field stored on the table
+        self.assertEqual(values[marge.id], (None, None))
+
+        # company field stored neither on the model nor on its `_inherits` parents
+        with self.assertRaises(MigrationError):
+            util.make_field_company_dependent(
+                cr, "res.users", "x_test_cd_unknown", "char", company_field="x_no_such_company_field"
+            )
+
 
 class TestHelpers(UnitTestCase):
     def test_model_table_conversion(self):
