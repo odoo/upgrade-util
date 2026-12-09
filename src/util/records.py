@@ -1688,7 +1688,7 @@ def delete_unused(cr, *xmlids, **kwargs):
                              `False` from `saas~18.1` on.
     :param list(str) or str include_m2m: list of m2m tables to include in the search.
                                          `"*"` for all.
-    :return: list of ids of removed records, if any
+    :return: list of xmlids of removed records, if any
     :rtype: list(int)
     """
     deactivate = kwargs.pop("deactivate", False)
