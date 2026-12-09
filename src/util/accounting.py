@@ -4,11 +4,19 @@ from contextlib import contextmanager
 
 from .fields import remove_field
 from .helpers import table_of_model
+from .misc import version_gte
 from .modules import module_installed
 from .orm import env, invalidate
 from .pg import create_column, explode_query_range, get_columns, parallel_execute
+from .records import delete_unused, ref
 
-__all__ = ["no_deprecated_accounts", "no_fiscal_lock", "skip_failing_python_taxes", "upgrade_analytic_distribution"]
+__all__ = [
+    "no_deprecated_accounts",
+    "no_fiscal_lock",
+    "remove_return_type",
+    "skip_failing_python_taxes",
+    "upgrade_analytic_distribution",
+]
 
 _logger = logging.getLogger(__name__)
 
@@ -137,3 +145,20 @@ def upgrade_analytic_distribution(cr, model, tag_table=None, account_field=None,
     parallel_execute(cr, explode_query_range(cr, query, table=table, alias="item"))
     remove_field(cr, model, account_field)
     remove_field(cr, model, tag_field)
+
+
+def remove_return_type(cr, xmlid):
+    if version_gte("20.0"):
+        id = ref(cr, xmlid)
+        if id and not delete_unused(cr, xmlid):
+            cr.execute(
+                """
+                UPDATE account_return_type
+                   SET active_fallback = False,
+                       active_selection = NULL
+                 WHERE id = %s
+                """,
+                [id],
+            )
+    else:
+        delete_unused(cr, xmlid, deactivate=True)
