@@ -6,9 +6,16 @@ from .fields import remove_field
 from .helpers import table_of_model
 from .modules import module_installed
 from .orm import env, invalidate
-from .pg import create_column, explode_query_range, get_columns, parallel_execute
+from .pg import column_exists, create_column, explode_query_range, get_columns, parallel_execute
+from .records import delete_unused, refs
 
-__all__ = ["no_deprecated_accounts", "no_fiscal_lock", "skip_failing_python_taxes", "upgrade_analytic_distribution"]
+__all__ = [
+    "no_deprecated_accounts",
+    "no_fiscal_lock",
+    "remove_return_types",
+    "skip_failing_python_taxes",
+    "upgrade_analytic_distribution",
+]
 
 _logger = logging.getLogger(__name__)
 
@@ -137,3 +144,22 @@ def upgrade_analytic_distribution(cr, model, tag_table=None, account_field=None,
     parallel_execute(cr, explode_query_range(cr, query, table=table, alias="item"))
     remove_field(cr, model, account_field)
     remove_field(cr, model, tag_field)
+
+
+def remove_return_types(cr, *xmlids):
+    if column_exists(cr, "account_return_type", "active"):
+        delete_unused(cr, *xmlids, deactivate=True)
+    else:
+        ids = refs(cr, xmlids, strict=True)
+        gone = delete_unused(cr, *xmlids)
+        to_deactivate = [i for x, i in ids.items() if x not in gone]
+        if to_deactivate:
+            cr.execute(
+                """
+                UPDATE account_return_type
+                   SET active_fallback = False,
+                       active_selection = NULL
+                 WHERE id = ANY(%s)
+                """,
+                [to_deactivate],
+            )
