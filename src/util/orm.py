@@ -721,12 +721,13 @@ def custom_module_field_as_manual(env, rollback=True, do_flush=False):
         WITH custom_rules AS (
                 SELECT r.id
                   FROM {0} r
-             LEFT JOIN ir_model_data d
+                  JOIN ir_model_data d
                     ON d.model = %s
                    AND d.res_id = r.id
-                 WHERE COALESCE(d.module, '') NOT IN %s
-                   AND r.active
+                 WHERE r.active
                    {1}
+              GROUP BY r.id
+                HAVING bool_and(d.module NOT IN %s AND d.module NOT IN ('__export__', '__custom__'))
                  )
         UPDATE {0} r
            SET active = false
