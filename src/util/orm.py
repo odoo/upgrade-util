@@ -799,7 +799,8 @@ def custom_module_field_as_manual(env, rollback=True, do_flush=False):
     if version_gte("9.0"):
         # 3.5.1 `_build_model` calls `check_pg_name` even if the table is not created/altered, and in some cases
         # models that have been converted to manual have a too long name, and we dont have the `_table` info.
-        patches.append(patch("odoo.models.check_pg_name", lambda name: None))
+        target = "odoo.orm.model_classes.check_pg_name" if version_gte("saas~18.2") else "odoo.models.check_pg_name"
+        patches.append(patch(target, lambda name: None))
 
     if version_between("9.0", "saas~14.3"):
         # 3.5.2: `display_name` is added automatically, as a base field, and depends on the field `name`
