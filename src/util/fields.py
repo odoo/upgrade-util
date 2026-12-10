@@ -939,8 +939,40 @@ def _convert_field_to_company_dependent(
         where_condition = cr.mogrify("{0} != %s", [default_value]).decode()
 
     if company_field:
-        where_condition += format_query(cr, " AND {} IS NOT NULL", company_field)
-        using = format_query(cr, "jsonb_build_object({}, {{0}})", company_field)
+        if column_exists(cr, table, company_field):
+            where_condition += format_query(cr, " AND {} IS NOT NULL", company_field)
+            using = format_query(cr, "jsonb_build_object({}, {{0}})", company_field)
+        else:
+            cr.execute(
+                "SELECT related FROM ir_model_fields WHERE model = %s AND name = %s AND related IS NOT NULL",
+                [model, company_field],
+            )
+            err_msg = "Cannot convert {}.{} to company dependent".format(model, company_field)
+            if not cr.rowcount:
+                raise UpgradeError("{}, the column doesn't exist in {}.".format(err_msg, table))
+            related_path = cr.fetchone()[0].split(".")
+            tables = [table]
+            for p in resolve_model_fields_path(cr, model, related_path):
+                if not column_exists(cr, tables[-1], p.field_name):
+                    break
+                tables.append(table_of_model(cr, p.relation_model))
+            if len(tables) != len(related_path) + 1 or tables[-1] != "res_company":
+                raise UpgradeError("{}, invalid related path {}".format(err_msg, ".".join(related_path)))
+            aliases = [table] + ["t{}".format(i) for i in range(len(tables) - 1)]
+
+            using = format_query(
+                cr,
+                # last alias is for res_company, the join ensures it isn't null
+                "(SELECT jsonb_build_object({}.id::text, {}.{{0}}) FROM {} WHERE {})",
+                aliases[-1],
+                table,
+                SQLStr(", ".join([format_query(cr, "{} AS {}", t, a) for t, a in zip(tables[1:], aliases[1:])])),
+                SQLStr(
+                    " AND ".join(
+                        [format_query(cr, "{}.{} = {}.id", *v) for v in zip(aliases[:-1], related_path, aliases[1:])]
+                    )
+                ),
+            )
     else:
         using = format_query(
             cr,
