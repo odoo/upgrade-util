@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import uuid
-from collections import OrderedDict  # used for python2 compatibility
+from collections import OrderedDict, defaultdict  # used for python2 compatibility
 from contextlib import contextmanager
 from operator import itemgetter
 
@@ -1677,6 +1677,10 @@ def delete_unused(cr, *xmlids, **kwargs):
     if the children marked as cascade removal are also not referenced. In which case
     the record and its children are all removed.
 
+    The `_inherits` parents of the records are created by the ORM and get an xmlid of their
+    own (`<xmlid>_<parent_model>`). Once a record is removed, its parents are checked for
+    removal too, unless they still have other `_inherits` children.
+
     .. note::
        The records that cannot be removed are set as `noupdate=True`.
 
@@ -1695,39 +1699,73 @@ def delete_unused(cr, *xmlids, **kwargs):
     keep_xmlids = kwargs.pop("keep_xmlids", not version_gte("saas~18.1"))
     include_m2m = kwargs.pop("include_m2m", ())
     if kwargs:
-        raise TypeError("delete_unused() got an unexpected keyword argument %r" % kwargs.popitem()[0])
+        raise TypeError("delete_unused() got an unexpected keyword argument {!r}".format(kwargs.popitem()[0]))
 
-    select_xids = " UNION ".join(
-        [
-            cr.mogrify("SELECT %s::varchar as module, %s::varchar as name", [module, name]).decode()
-            for xmlid in xmlids
-            for module, _, name in [xmlid.partition(".")]
-        ]
-    )
+    modules, _, names = map(list, zip(*[xmlid.partition(".") for xmlid in xmlids]))
 
     cr.execute(
         """
-       WITH xids AS (
-         {}
-       ),
-       _upd AS (
-            UPDATE ir_model_data d
-               SET noupdate = true
-              FROM xids x
-             WHERE d.module = x.module
-               AND d.name = x.name
-         RETURNING d.id, d.model, d.res_id, d.module || '.' || d.name as xmlid
-       )
-       SELECT model, array_agg(res_id ORDER BY id), array_agg(xmlid ORDER BY id)
-         FROM _upd
-     GROUP BY model
-    """.format(select_xids)
+        WITH xids AS (
+            SELECT UNNEST(%s::text[]) AS module,
+                   UNNEST(%s::text[]) AS name
+        ),
+        _upd AS (
+             UPDATE ir_model_data d
+                SET noupdate = true
+               FROM xids x
+              WHERE d.module = x.module
+                AND d.name = x.name
+          RETURNING d.id, d.model, d.res_id, d.module || '.' || d.name as xmlid
+        )
+            SELECT model, array_agg(res_id ORDER BY id), array_agg(xmlid ORDER BY id)
+              FROM _upd
+          GROUP BY model
+        """,
+        [modules, names],
     )
 
     deleted = []
+    check_children_candidates = defaultdict(list)  # model -> info, per model we will check if there are children later
+    kept_parent_imd_ids = []  # in case we remove xmlids, keep track of kept parent xmlids
     for model, ids, xids in cr.fetchall():
         table = table_of_model(cr, model)
         res_id_to_xmlid = dict(zip(ids, xids))
+
+        # The ORM removes the parents' xmlids once no longer loaded, cascading to the children.
+        parent_xids = []
+        for parent_model, inh in direct_inherit_parents(cr, model):
+            if not inh.via:
+                continue
+            query = format_query(
+                cr,
+                """
+                WITH children AS (
+                    SELECT UNNEST(%(ids)s::int4[]) AS id,
+                           UNNEST(%(xids)s::varchar[]) AS xmlid
+                )
+                UPDATE ir_model_data d
+                   SET noupdate = TRUE
+                  FROM children c
+                  JOIN {} t
+                    ON t.id = c.id
+                 WHERE d.model = %(parent_model)s
+                   AND d.res_id = t.{}
+                   AND d.module || '.' || d.name = c.xmlid || %(suffix)s
+             RETURNING c.id, d.id, d.model, d.res_id, d.module || '.' || d.name
+                """,
+                table,
+                inh.via,
+            )
+            cr.execute(
+                query,
+                {
+                    "ids": list(ids),
+                    "xids": list(xids),
+                    "parent_model": parent_model,
+                    "suffix": "_" + parent_model.replace(".", "_"),
+                },
+            )
+            parent_xids.extend(cr.fetchall())
 
         cascade_children = [
             fk_col
@@ -1813,15 +1851,52 @@ def delete_unused(cr, *xmlids, **kwargs):
         remove_records(cr, model, sub_ids)
         deleted.extend(res_id_to_xmlid[r] for r in sub_ids if r in res_id_to_xmlid)
 
+        removed = set(sub_ids)
+        for child_id, imd_id, parent_model, parent_id, parent_xid in parent_xids:
+            if child_id in removed:
+                check_children_candidates[parent_model].append((imd_id, parent_id, parent_xid))
+            else:
+                kept_parent_imd_ids.append(imd_id)
+
         if deactivate:
             deactivate_ids = tuple(set(ids) - set(sub_ids))
             if deactivate_ids:
                 cr.execute(format_query(cr, "UPDATE {} SET active = false WHERE id IN %s", table), [deactivate_ids])
 
+    # Removing a parent would cascade to its remaining children, if any.
+    parent_xids_to_check = []
+    for parent_model, candidates in check_children_candidates.items():
+        childless = {parent_id for _, parent_id, _ in candidates}  # assume all are childless, update in the loop
+        for inh in for_each_inherit(cr, parent_model):
+            if not childless:
+                break
+            child_table = table_of_model(cr, inh.model)
+            if not (inh.via and column_exists(cr, child_table, inh.via)):
+                continue
+            cr.execute(
+                format_query(cr, "SELECT {0} FROM {1} WHERE {0} = ANY(%s) GROUP BY 1", inh.via, child_table),
+                [list(childless)],
+            )
+            # pop childless candidates as soon as we find proof of children
+            childless.difference_update(parent_id for (parent_id,) in cr.fetchall())
+        for imd_id, parent_id, parent_xid in candidates:
+            if parent_id in childless:
+                parent_xids_to_check.append(parent_xid)
+            else:
+                kept_parent_imd_ids.append(imd_id)
+
+    if parent_xids_to_check:
+        deleted.extend(
+            delete_unused(
+                cr, *parent_xids_to_check, deactivate=deactivate, keep_xmlids=keep_xmlids, include_m2m=include_m2m
+            )
+        )
+
     if not keep_xmlids:
         query = """
             WITH xids AS (
-                {}
+                SELECT UNNEST(%s::text[]) AS module,
+                       UNNEST(%s::text[]) AS name
             )
             DELETE
               FROM ir_model_data d
@@ -1829,7 +1904,9 @@ def delete_unused(cr, *xmlids, **kwargs):
              WHERE d.module = x.module
                AND d.name = x.name
         """
-        cr.execute(query.format(select_xids))
+        cr.execute(query, [modules, names])
+        if kept_parent_imd_ids:
+            cr.execute("DELETE FROM ir_model_data WHERE id = ANY(%s)", [kept_parent_imd_ids])
 
     return deleted
 

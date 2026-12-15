@@ -2639,6 +2639,90 @@ class TestRecords(UnitTestCase):
         self.assertEqual(view_type, "form")
 
 
+class TestDeleteUnused(UnitTestCase):
+    def setUp(self):
+        super().setUp()
+        cr = self.env.cr
+        if not util.version_gte("12.0"):
+            self.skipTest("`_load_records` only exists from Odoo 12")
+        if not util.module_installed(cr, "product"):
+            self.skipTest("module `product` not installed")
+
+        # a base version alike the ones of real upgrades, for the inherits to be found
+        base_version = util.parse_version(util.misc.release.series + ".1.3")
+        patch_base_version = mock.patch.dict(util.ENVIRON, {"__base_version": base_version})
+        patch_base_version.start()
+        self.addCleanup(patch_base_version.stop)
+
+        # as if loaded from a data file: the template gets the xmlid `<xmlid>_product_template`
+        # one module per test, see `_inherits_xmlids`
+        xmlid = f"__test_delete_unused_{uuid.uuid4().hex}__.product"
+        product = self.env["product.product"]._load_records(
+            [{"xml_id": xmlid, "values": {"name": "test delete_unused inherits"}, "noupdate": False}]
+        )
+        util.flush(product)
+
+        cr.execute(
+            "ALTER TABLE res_partner ADD COLUMN _product_id integer REFERENCES product_product(id) ON DELETE RESTRICT"
+        )
+        self.addCleanup(cr.execute, "ALTER TABLE res_partner DROP COLUMN _product_id")
+
+        self.xmlid = xmlid
+        self.product = product
+
+    def _inherits_xmlids(self, xmlid):
+        self.env.cr.execute(
+            "SELECT module || '.' || name, noupdate FROM ir_model_data WHERE module = %s",
+            [xmlid.partition(".")[0]],
+        )
+        return dict(self.env.cr.fetchall())
+
+    @parametrize([(False,), (True,)])
+    def test_delete_unused_inherits_referenced(self, keep_xmlids):
+        xmlid, product, template = self.xmlid, self.product, self.product.product_tmpl_id
+
+        # make a reference to the product
+        partner = self.env["res.partner"].create({"name": "test delete_unused inherits"})
+        util.flush(partner)
+        self.env.cr.execute("UPDATE res_partner SET _product_id = %s WHERE id = %s", [product.id, partner.id])
+
+        deleted = util.delete_unused(self.env.cr, xmlid, keep_xmlids=keep_xmlids)
+
+        self.assertEqual(deleted, [])
+        # the ORM must not remove the template (noupdate or no xmlid): it would cascade to the variant
+        expected = {xmlid: True, xmlid + "_product_template": True} if keep_xmlids else {}
+        self.assertEqual(self._inherits_xmlids(xmlid), expected)
+        self.assertTrue(product.exists())
+        self.assertTrue(template.exists())
+
+    def test_delete_unused_inherits_unused(self):
+        xmlid, product, template = self.xmlid, self.product, self.product.product_tmpl_id
+
+        deleted = util.delete_unused(self.env.cr, xmlid)
+
+        self.assertEqual(deleted, [xmlid, xmlid + "_product_template"])
+        self.assertEqual(self._inherits_xmlids(xmlid), {})
+        self.assertFalse(product.exists())
+        self.assertFalse(template.exists())
+
+    @parametrize([(False,), (True,)])
+    def test_delete_unused_inherits_other_children(self, keep_xmlids):
+        xmlid, product, template = self.xmlid, self.product, self.product.product_tmpl_id
+        # Add a custom variant; archived as the combination of a template is unique among active variants
+        # Unique index on (product_tmpl_id, combination_indices) WHERE active IS TRUE
+        custom = self.env["product.product"].create({"product_tmpl_id": template.id, "active": False})
+
+        deleted = util.delete_unused(self.env.cr, xmlid, keep_xmlids=keep_xmlids)
+
+        self.assertEqual(deleted, [xmlid])
+        # the ORM must not remove the template (noupdate or no xmlid): it would cascade to the custom variant
+        expected = {xmlid + "_product_template": True} if keep_xmlids else {}
+        self.assertEqual(self._inherits_xmlids(xmlid), expected)
+        self.assertFalse(product.exists())
+        self.assertTrue(template.exists())
+        self.assertTrue(custom.exists())
+
+
 class TestEditView(UnitTestCase):
     @parametrize(
         [
