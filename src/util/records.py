@@ -682,6 +682,13 @@ def remove_records(cr, model, ids):
     for fk_tbl, fk_col, _, fk_act in get_fk(cr, table, quote_ident=False):
         if not (fk_act == "c" and fk_tbl not in m2m_tables):
             continue
+        # if `fk_tbl` has no reference to the removed `ids` there won't be anything to clean
+        cr.execute(
+            format_query(cr, "SELECT 1 FROM {} WHERE {} IN %s LIMIT 1", fk_tbl, fk_col),
+            [ids],
+        )
+        if not cr.rowcount:
+            continue
         delete_queries.append(
             cr.mogrify(
                 format_query(
