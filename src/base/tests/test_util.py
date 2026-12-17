@@ -2122,6 +2122,58 @@ class TestQueryIds(UnitTestCase):
         ), util.query_ids(cr, "SELECT * FROM (VALUES (1), (1)) AS x(x)") as ids:
             list(ids)
 
+    def test_percent_in_query(self):
+        result = list(
+            util.query_ids(self.env.cr, "SELECT * FROM (VALUES (1, 'a%'), (2, 'b')) AS x(x, y) WHERE y LIKE '%\\%'")
+        )
+        self.assertEqual(result, [1])
+
+    def test_nested(self):
+        cr = self.env.cr
+        with util.query_ids(cr, "SELECT * FROM (VALUES (1), (2), (3)) AS x(x)", itersize=1) as outer:
+            first = next(outer)
+            with util.query_ids(cr, "SELECT * FROM (VALUES (10), (20)) AS x(x)") as inner:
+                self.assertEqual(list(inner), [10, 20])
+            self.assertEqual([first, *outer], [1, 2, 3])
+
+        cr.execute("SELECT pg_relation_size('_upgrade_query_ids')")
+        self.assertEqual(cr.fetchone()[0], 0)
+
+    def test_close_order(self):
+        cr = self.env.cr
+
+        def query_ids(*values):
+            return util.query_ids(
+                cr, "SELECT * FROM (VALUES {}) AS x(x)".format(", ".join("({})".format(v) for v in values)), itersize=1
+            )
+
+        def remaining_rows():
+            cr.execute("SELECT count(*) FROM _upgrade_query_ids")
+            return cr.fetchone()[0]
+
+        # open A, B, C: all three cursors stay open
+        a, b, c = query_ids(1, 2, 3), query_ids(4, 5, 6), query_ids(7, 8, 9)
+        first_a, first_b, first_c = next(a), next(b), next(c)
+
+        # close B, A, C
+        self.assertEqual([first_b, *b], [4, 5, 6])
+        self.assertEqual(remaining_rows(), 6)  # A and C rows are kept
+        self.assertEqual([first_a, *a], [1, 2, 3])
+        self.assertEqual(remaining_rows(), 3)  # C rows are kept
+        self.assertEqual([first_c, *c], [7, 8, 9])
+
+        cr.execute("SELECT pg_relation_size('_upgrade_query_ids')")
+        self.assertEqual(cr.fetchone()[0], 0)
+
+    def test_commit(self):
+        with db_connect(self.env.cr.dbname).cursor() as cr, util.query_ids(
+            cr, "SELECT * FROM (VALUES (1), (2), (3)) AS x(x)", itersize=1
+        ) as ids:
+            result = [next(ids)]
+            cr.commit()
+            result.extend(ids)
+        self.assertEqual(result, [1, 2, 3])
+
 
 class TestRecords(UnitTestCase):
     def test_rename_xmlid(self):

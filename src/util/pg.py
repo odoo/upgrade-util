@@ -2245,46 +2245,78 @@ class query_ids(object):
     def __init__(self, cr, query, itersize=None):
         self._ncr = None
         self._cr = cr
-        self._tmp_tbl = "_upgrade_query_ids_{}".format(uuid.uuid4().hex)
+        self._key = None
         cr.execute(
-            format_query(
-                cr,
-                "CREATE UNLOGGED TABLE {}(id) AS (WITH query AS ({}) SELECT * FROM query)",
-                self._tmp_tbl,
-                SQLStr(query),
-            )
+            """
+            CREATE TEMP TABLE IF NOT EXISTS _upgrade_query_ids(
+                                                key int, id int8, PRIMARY KEY (key, id)
+                                            )
+                                  ON COMMIT PRESERVE ROWS;
+            CREATE TEMP SEQUENCE IF NOT EXISTS _upgrade_query_ids_key_seq
+            """
         )
-        self._len = cr.rowcount
-        idtype = column_type(cr, self._tmp_tbl, "id")
-        if idtype not in ["int4", "int8"]:
-            raise TypeError("The query for ids is producing values of an unexpected type {}\n{}".format(idtype, query))
+        cr.execute("SELECT nextval('_upgrade_query_ids_key_seq')")
+        [key] = cr.fetchone()
         try:
             cr.execute(
                 format_query(
                     cr,
-                    "ALTER TABLE {} ADD CONSTRAINT {} PRIMARY KEY (id)",
-                    self._tmp_tbl,
-                    "pk_{}_id".format(self._tmp_tbl),
-                )
+                    """
+                      WITH query(id) AS ({ids_query})
+                    INSERT INTO _upgrade_query_ids(key, id)
+                    SELECT %s, q.id
+                      FROM query q
+                    """,
+                    # the key is passed as a parameter: any `%` of the query must be literal
+                    ids_query=SQLStr(query.replace("%", "%%")),
+                ),
+                [key],
             )
         except psycopg2.IntegrityError as e:
             if e.pgcode in [errorcodes.UNIQUE_VIOLATION, errorcodes.NOT_NULL_VIOLATION]:
                 raise ValueError("The query for ids is producing duplicate or NULL values:\n{}".format(query))
             raise
-        self._ncr = named_cursor(cr, itersize)
-        self._ncr.execute(format_query(cr, "SELECT id FROM {} ORDER BY id", self._tmp_tbl))
-        self._it = iter(self._ncr)
+        except psycopg2.ProgrammingError as e:
+            if e.pgcode == errorcodes.DATATYPE_MISMATCH:
+                raise TypeError("The query for ids is producing values of an unexpected type\n{}".format(query))
+            raise
+        self._key = key
+        self._len = cr.rowcount
+        if self._len:
+            self._ncr = named_cursor(cr, itersize)
+            self._ncr.execute("SELECT id FROM _upgrade_query_ids WHERE key = %s ORDER BY id", [key])
+            self._it = iter(self._ncr)
+        else:
+            self._it = iter(())
 
     def _close(self):
-        if self._ncr:
-            if self._ncr.closed:
-                return
+        if self._ncr and not self._ncr.closed:
             self._ncr.close()
+        if self._key is None:
+            return
         try:
-            self._cr.execute(format_query(self._cr, "DROP TABLE IF EXISTS {}", self._tmp_tbl))
+            # Temp tables are never autovacuumed, thus only TRUNCATE removes dead tuples, but it is only possible when
+            # this class instance is the only active user of the shared table. Since temp tables are scoped to the
+            # session, there's no concern about parallelism, only nested query_ids usage, which is sequential. Thus it
+            # is safe once no other query_ids of this session has rows left.
+            #
+            # `_close` is called from `__del__`, thus this could be triggered by the GC, potentially between any
+            # execute on `self._cr` and the read of its results (rowcount, fetchone, fetchall...). Use our own cursor
+            # here. IMPORTANT: `_cr._cnx` is the underlying psycopg2 connection that we **must** reuse, we cannot risk
+            # getting one from the Odoo pool!
+            with self._cr._cnx.cursor() as cr:
+                cr.execute(
+                    "SELECT 1 FROM _upgrade_query_ids WHERE key != %s LIMIT 1",
+                    [self._key],
+                )
+                if cr.rowcount:
+                    cr.execute("DELETE FROM _upgrade_query_ids WHERE key = %s", [self._key])
+                else:
+                    cr.execute("TRUNCATE _upgrade_query_ids")
         except psycopg2.InternalError as e:
             if e.pgcode != errorcodes.IN_FAILED_SQL_TRANSACTION:
                 raise
+        self._key = None
 
     def __len__(self):
         return self._len
@@ -2293,7 +2325,7 @@ class query_ids(object):
         return self
 
     def __next__(self):
-        if self._ncr.closed:
+        if self._ncr is not None and self._ncr.closed:
             raise StopIteration
         try:
             return next(self._it)[0]
