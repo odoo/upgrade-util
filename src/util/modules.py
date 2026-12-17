@@ -331,7 +331,14 @@ def uninstall_theme(cr, theme, base_theme=None):
 
     env_ = env(cr)
     IrModuleModule = env_["ir.module.module"]
-    if base_theme:
+
+    if version_gte("saas~20.2"):
+        for website in env_["website"].search([("theme_id", "=", theme_id)]):
+            env_["theme.utils"]._theme_remove(website)
+        # Unlink the theme's assets through the ORM so that the ondelete hook
+        # also removes their website copies
+        env_["ir.asset"].search([("theme_id", "=", theme_id), ("website_id", "=", False)]).unlink()
+    elif base_theme:
         cr.execute("SELECT id FROM ir_module_module WHERE name=%s", (base_theme,))
         (website_theme_id,) = cr.fetchone() or [None]
         theme_extension = IrModuleModule.browse(theme_id)
