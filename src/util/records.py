@@ -1869,6 +1869,12 @@ def delete_unused(cr, *xmlids, **kwargs):
             deactivate_ids = tuple(set(ids) - set(sub_ids))
             if deactivate_ids:
                 cr.execute(format_query(cr, "UPDATE {} SET active = false WHERE id IN %s", table), [deactivate_ids])
+            elif not column_exists(cr, table, "active"):
+                _logger.error(
+                    "delete_unused: cannot deactivate records of model %r: table %r has no `active` column",
+                    model,
+                    table,
+                )
 
     # Removing a parent would cascade to its remaining children, if any.
     parent_xids_to_check = []
