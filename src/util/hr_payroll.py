@@ -2,10 +2,10 @@ import logging
 
 from .fields import remove_field
 from .misc import version_between
-from .pg import SQLStr, _existing_columns, format_query
+from .pg import SQLStr, _existing_columns, bulk_update_table, explode_execute, format_query
 from .records import delete_unused, refs
 
-__all__ = ["remove_salary_rule", "remove_salary_rules"]
+__all__ = ["remove_salary_rule", "remove_salary_rules", "rename_salary_rule_codes"]
 
 _logger = logging.getLogger(__name__)
 
@@ -95,3 +95,27 @@ else:
 def remove_salary_rule(cr, xmlid):
     # XXX deprecate function?
     remove_salary_rules(cr, xmlid)
+
+
+def rename_salary_rule_codes(cr, mapping):
+    """
+    Change the code of salary rules, and of their payslip lines.
+
+    :param dict mapping: new code by salary rule xmlid, under the format `module.name`
+    """
+    codes = {rule_id: mapping[xmlid] for xmlid, rule_id in refs(cr, mapping.keys(), strict=True).items()}
+    if not codes:
+        return
+    bulk_update_table(cr, "hr_salary_rule", "code", codes)
+    rule_ids, new_codes = zip(*codes.items())
+    query = cr.mogrify(
+        """
+        UPDATE hr_payslip_line l
+           SET code = m.code
+          FROM unnest(%s::int[], %s::varchar[]) AS m(rule_id, code)
+         WHERE l.salary_rule_id = m.rule_id
+           AND {parallel_filter}
+        """,
+        [list(rule_ids), list(new_codes)],
+    ).decode()
+    explode_execute(cr, query, table="hr_payslip_line", alias="l")
