@@ -1854,7 +1854,7 @@ class TestField(UnitTestCase):
         )
         test_partners.invalidate_recordset(["x_test_cd_1", "x_test_cd_2"])
 
-        # Using company_id as default, only records with company set are updated
+        # Using company_id as default, records without company get their value in every company
         util.make_field_company_dependent(cr, "res.partner", "x_test_cd_1", "char")
         util.make_field_company_dependent(cr, "res.partner", "x_test_cd_2", "char", company_field=False)
 
@@ -1867,7 +1867,7 @@ class TestField(UnitTestCase):
 
         test_partners_c1 = test_partners.with_company(c1.id)
         self.assertEqual(test_partners_c1[0].x_test_cd_1, "A")
-        self.assertFalse(test_partners_c1[1].x_test_cd_1)
+        self.assertEqual(test_partners_c1[1].x_test_cd_1, "B")
         self.assertFalse(test_partners_c1[2].x_test_cd_1)
         self.assertEqual(test_partners_c1[0].x_test_cd_2, "A")
         self.assertEqual(test_partners_c1[1].x_test_cd_2, "B")
@@ -1875,7 +1875,7 @@ class TestField(UnitTestCase):
 
         test_partners_c2 = test_partners.with_company(c2.id)
         self.assertFalse(test_partners_c2[0].x_test_cd_1)
-        self.assertFalse(test_partners_c2[1].x_test_cd_1)
+        self.assertEqual(test_partners_c2[1].x_test_cd_1, "B")
         self.assertFalse(test_partners_c2[2].x_test_cd_1)
         self.assertEqual(test_partners_c2[0].x_test_cd_2, "A")
         self.assertEqual(test_partners_c2[1].x_test_cd_2, "B")
@@ -1938,8 +1938,10 @@ class TestField(UnitTestCase):
         cr.execute("SELECT id, x_test_cd_own, x_test_cd_in FROM res_users WHERE id IN %s", [(homer.id, marge.id)])
         values = {id_: (own, inh) for id_, own, inh in cr.fetchall()}
         self.assertEqual(values[homer.id], ({str(c1.id): "A"}, {str(c2.id): "A"}))
-        # no company on the parent: value is dropped, same as for a company field stored on the table
-        self.assertEqual(values[marge.id], (None, None))
+        # no company on the parent: value kept for every company, same as for a company field stored on the table
+        cr.execute("SELECT id FROM res_company")
+        all_companies = {str(cid): "B" for (cid,) in cr.fetchall()}
+        self.assertEqual(values[marge.id], (None, all_companies))
 
         # company field stored neither on the model nor on its `_inherits` parents
         with self.assertRaises(MigrationError):

@@ -947,8 +947,18 @@ def _convert_field_to_company_dependent(
         )
         alter_column_type(cr, table, field, "jsonb", using=using, where=where_condition)
     elif column_exists(cr, table, company_field):
-        where_condition += format_query(cr, " AND {} IS NOT NULL", company_field)
-        using = format_query(cr, "jsonb_build_object({}, {{0}})", company_field)
+        using = format_query(
+            cr,
+            """
+            CASE WHEN {table}.{company} IS NULL
+                 THEN (SELECT jsonb_object_agg(c.id::text, {table}.{{0}}) FROM res_company c)
+                 ELSE jsonb_build_object({table}.{company}, {table}.{{0}})
+             END
+            """,
+            table=table,
+            company=company_field,
+        )
+
         alter_column_type(cr, table, field, "jsonb", using=using, where=where_condition)
     else:
         # check if the company_field is a related (with all the chain stored)
@@ -969,8 +979,17 @@ def _convert_field_to_company_dependent(
         if len(tables) != len(related_path) + 1 or tables[-1] != "res_company":
             raise UpgradeError("{}, invalid related path {}".format(err_msg, ".".join(related_path)))
 
+        # only the last join, on `res_company`, is a LEFT JOIN: records without company are kept
+        # (shared, see below) while a broken path in between still excludes the record.
         joins = "\n".join(
-            format_query(cr, "JOIN {t} AS {a} ON {a}.id = {p}.{f}", t=t, a="t{}".format(i), p="t{}".format(i - 1), f=f)
+            format_query(
+                cr,
+                ("LEFT JOIN" if i == len(related_path) else "JOIN") + " {t} AS {a} ON {a}.id = {p}.{f}",
+                t=t,
+                a="t{}".format(i),
+                p="t{}".format(i - 1),
+                f=f,
+            )
             for i, (t, f) in enumerate(zip(tables[1:], related_path), 1)
         )
 
@@ -989,7 +1008,10 @@ def _convert_field_to_company_dependent(
                    AND {{parallel_filter}}
             )
             UPDATE {table} t
-               SET {tmp_column} = jsonb_build_object(_r.company_id, _r.value)
+               SET {tmp_column} = CASE WHEN _r.company_id IS NULL
+                                       THEN (SELECT jsonb_object_agg(c.id::text, _r.value) FROM res_company c)
+                                       ELSE jsonb_build_object(_r.company_id, _r.value)
+                                   END
               FROM _r
              WHERE _r.id = t.id
             """,
