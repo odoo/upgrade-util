@@ -147,10 +147,14 @@ def upgrade_analytic_distribution(cr, model, tag_table=None, account_field=None,
 
 
 def remove_return_types(cr, *xmlids):
-    if column_exists(cr, "account_return_type", "active"):
+    ids = refs(cr, xmlids, strict=True)
+    if not ids:
+        return
+    if not column_exists(cr, "account_return_type", "active_fallback"):
+        if not column_exists(cr, "account_return_type", "active"):
+            create_column(cr, "account_return_type", "active", "boolean", default=True)
         delete_unused(cr, *xmlids, deactivate=True)
     else:
-        ids = refs(cr, xmlids, strict=True)
         gone = delete_unused(cr, *xmlids)
         to_deactivate = [i for x, i in ids.items() if x not in gone]
         if to_deactivate:
