@@ -2795,6 +2795,13 @@ class TestDeleteUnused(UnitTestCase):
         )
         return dict(self.env.cr.fetchall())
 
+    def _drop_side_references(self, products):
+        # `stock_account` logs the cost of new products in `product.value`, whose `product_id`
+        # is `ON DELETE SET NULL` up to saas~19.x, hence counted as a reference by `delete_unused`
+        cr = self.env.cr
+        if util.table_exists(cr, "product_value"):
+            cr.execute("DELETE FROM product_value WHERE product_id = ANY(%s)", [products.ids])
+
     @parametrize([(False,), (True,)])
     def test_delete_unused_inherits_referenced(self, keep_xmlids):
         xmlid, product, template = self.xmlid, self.product, self.product.product_tmpl_id
@@ -2804,6 +2811,7 @@ class TestDeleteUnused(UnitTestCase):
         util.flush(partner)
         self.env.cr.execute("UPDATE res_partner SET _product_id = %s WHERE id = %s", [product.id, partner.id])
 
+        self._drop_side_references(product)
         deleted = util.delete_unused(self.env.cr, xmlid, keep_xmlids=keep_xmlids)
 
         self.assertEqual(deleted, [])
@@ -2816,6 +2824,7 @@ class TestDeleteUnused(UnitTestCase):
     def test_delete_unused_inherits_unused(self):
         xmlid, product, template = self.xmlid, self.product, self.product.product_tmpl_id
 
+        self._drop_side_references(product)
         deleted = util.delete_unused(self.env.cr, xmlid)
 
         self.assertEqual(deleted, [xmlid, xmlid + "_product_template"])
@@ -2829,7 +2838,9 @@ class TestDeleteUnused(UnitTestCase):
         # Add a custom variant; archived as the combination of a template is unique among active variants
         # Unique index on (product_tmpl_id, combination_indices) WHERE active IS TRUE
         custom = self.env["product.product"].create({"product_tmpl_id": template.id, "active": False})
+        util.flush(custom)
 
+        self._drop_side_references(custom)
         deleted = util.delete_unused(self.env.cr, xmlid, keep_xmlids=keep_xmlids)
 
         self.assertEqual(deleted, [xmlid])
