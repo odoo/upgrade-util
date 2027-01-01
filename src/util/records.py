@@ -1013,7 +1013,18 @@ def remove_menus(cr, menu_ids):
     )
 
 
-def remove_group(cr, xml_id=None, group_id=None):
+def remove_group(cr, xml_id=None, group_id=None, keep_implied=True):
+    """
+    Remove a group and its references.
+
+    :param str xml_id: xml_id of the group to remove, under the format `module.name`
+    :param int group_id: id of the group to remove, alternative to `xml_id`
+    :param bool keep_implied: whether the users of the group, directly or through a group implying
+                              it, keep the groups it directly implies. They are added as explicit
+                              members; the implied groups hierarchy is not modified. Since
+                              saas~18.2, memberships obtained through implied groups are no longer
+                              stored, so without this, removing the group also removes them.
+    """
     assert bool(xml_id) ^ bool(group_id)
     if xml_id:
         group_id = ref(cr, xml_id)
@@ -1081,7 +1092,35 @@ def remove_group(cr, xml_id=None, group_id=None):
             + "\nPlease remove them manually or remove the foreign key constraints set as RESTRICT."
         )
 
+    if keep_implied:
+        _transfer_implied_groups(cr, group_id)
+
     remove_records(cr, "res.groups", [group_id])
+
+
+def _transfer_implied_groups(cr, group_id):
+    # Users of the group, directly or through a group implying it, become members of the groups it implies
+    cr.execute(
+        """
+        WITH RECURSIVE parents AS (
+            SELECT %(gid)s AS gid
+             UNION
+            SELECT r.gid
+              FROM res_groups_implied_rel r
+              JOIN parents p
+                ON p.gid = r.hid
+        )
+        INSERT INTO res_groups_users_rel (gid, uid)
+             SELECT i.hid, u.uid
+               FROM res_groups_users_rel u
+               JOIN parents p
+                 ON p.gid = u.gid
+               JOIN res_groups_implied_rel i
+                 ON i.gid = %(gid)s
+        ON CONFLICT DO NOTHING
+        """,
+        {"gid": group_id},
+    )
 
 
 def rename_xmlid(cr, old, new, noupdate=None, on_collision="fail"):
