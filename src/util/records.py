@@ -1517,6 +1517,7 @@ def __update_record_from_xml(
             extra_references.append(ref)
 
     xml_fields = set()
+    xml_models = set()
     for f in manifest.get("data", []):
         if not f.endswith(".xml"):
             continue
@@ -1530,6 +1531,8 @@ def __update_record_from_xml(
                     # use a data tag inside openerp tag to be compatible with all supported versions
                     root = roots[xml_filename] = lxml.etree.fromstring("<openerp><data/></openerp>")
                 parent = node.getparent()
+                if node.tag == "record":
+                    xml_models.add(node.get("model"))
                 if node.tag == "record" and fields is not None:
                     for fn in node.xpath("./field[@name]"):
                         if fn.attrib["name"] not in fields:
@@ -1567,6 +1570,19 @@ def __update_record_from_xml(
         raise ValueError("Cannot find %r%s" % (xmlid, suffix))
 
     new_env = env(cr)
+
+    if version_gte("saas~18.3") and "mail.template" in xml_models and not getattr(new_env.registry, "loaded", True):
+        # Since saas~18.3, `mail.template` renders its dynamic fields on write to validate them.
+        # Before all modules are loaded (i.e. outside `end-` scripts), custom/Studio fields
+        # depending on not-yet-loaded modules are missing from the registry, making the
+        # render (and thus the upgrade) fail on customized templates.
+        _logger.log(
+            NEARLYWARN,
+            "Early use of `update_record_from_xml` for `mail.template` record %r: not all modules are loaded yet, "
+            "fields used in the template (e.g. custom fields depending on other modules) may not exist, causing "
+            "the render check to fail. Consider calling it from an `end-` script.",
+            xmlid,
+        )
 
     # override requested fields not found in xml
     if fields is not None:
